@@ -2254,12 +2254,12 @@ async fn a_reused_code_revokes_the_tokens_issued_from_it() {
     );
 }
 
-/// L-3: 入れ替え済みの refresh が猶予の後にもう一度来たら、そのクライアントのトークンを全部失効させる。
+/// 入れ替え済みの refresh が猶予の後にもう一度来ても、断るだけで系列は失効させない
+/// （プラットフォームに残った古い控えが数時間後に再提示してくるため）。
 #[tokio::test]
-async fn a_refresh_reused_after_the_grace_revokes_the_clients_tokens() {
+async fn a_refresh_reused_after_the_grace_is_rejected_without_revoking() {
     let h = harness();
     let (access, refresh, client_id) = issue_token(&h.app).await;
-    let (other_access, _, _) = issue_token(&h.app).await;
     let rotated = refresh_with(&h.app, &refresh, &client_id).await;
     assert_eq!(rotated.status, StatusCode::OK, "{}", rotated.body);
     let new_access = rotated.json()["access_token"].as_str().unwrap().to_string();
@@ -2268,7 +2268,6 @@ async fn a_refresh_reused_after_the_grace_revokes_the_clients_tokens() {
         .unwrap()
         .to_string();
 
-    // 猶予のうちの再送は、断るだけで失効させない
     let early = refresh_with(&h.app, &refresh, &client_id).await;
     assert_eq!(early.json()["error"], "invalid_grant");
     assert_eq!(
@@ -2292,18 +2291,14 @@ async fn a_refresh_reused_after_the_grace_revokes_the_clients_tokens() {
         .unwrap()
         .contains("already used"));
     for token in [&access, &new_access] {
-        assert_eq!(
-            mcp(&h.app, Some(token), 2).await.status,
-            StatusCode::UNAUTHORIZED
-        );
+        assert_eq!(mcp(&h.app, Some(token), 2).await.status, StatusCode::OK);
     }
+
+    let next = refresh_with(&h.app, &new_refresh, &client_id).await;
+    assert_eq!(next.status, StatusCode::OK, "{}", next.body);
+    let next_access = next.json()["access_token"].as_str().unwrap().to_string();
     assert_eq!(
-        refresh_with(&h.app, &new_refresh, &client_id).await.json()["error"],
-        "invalid_grant"
-    );
-    // 別のクライアントには響かない
-    assert_eq!(
-        mcp(&h.app, Some(&other_access), 3).await.status,
+        mcp(&h.app, Some(&next_access), 3).await.status,
         StatusCode::OK
     );
 }

@@ -1809,43 +1809,37 @@ impl OAuthServer {
         Ok(found)
     }
 
-    /// 使用済みの refresh がもう一度来たとき。入れ替えから `REFRESH_GRACE_SECS` を過ぎていれば漏れたものとみなし、
-    /// 同じクライアントと subject のトークンを全部失効させて true を返す。猶予のうちは、同時に refresh した
-    /// 要求の行き違いとみなして何もしない。
-    pub fn revoke_on_refresh_reuse(
+    /// 使用済みの refresh がもう一度来たとき、そうであれば true を返す。何も失効させない。
+    /// プラットフォーム側に残った古い控えが数時間後に再提示してくることがあり、失効させると
+    /// 正規の接続まで切れるため。入れ替えから `REFRESH_GRACE_SECS` を過ぎた再提示だけ warn に残す
+    /// （猶予のうちは同時に refresh した要求の行き違い）。
+    pub fn warn_on_refresh_reuse(
         &self,
         client: &ClientRecord,
         token: &str,
     ) -> Result<bool, DbError> {
-        let now = now();
-        let revoked = self.db.write(|tx| -> rusqlite::Result<bool> {
-            let used: Option<(String, i64)> = tx
-                .query_row(
-                    "SELECT subject, used_at FROM oauth_tokens WHERE token_sha256 = ?1 \
-                     AND kind = 'refresh' AND client_id = ?2 AND used_at IS NOT NULL",
-                    params![sha256_hex(token), client.client_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            let Some((subject, used_at)) = used else {
-                return Ok(false);
-            };
-            if used_at + REFRESH_GRACE_SECS > now {
-                return Ok(false);
-            }
-            let revoked = tx.execute(
-                "DELETE FROM oauth_tokens WHERE client_id = ?1 AND subject = ?2",
-                params![client.client_id, subject],
-            )?;
+        let used: Option<(String, i64)> = self.db.read(|c| {
+            c.query_row(
+                "SELECT subject, used_at FROM oauth_tokens WHERE token_sha256 = ?1 \
+                 AND kind = 'refresh' AND client_id = ?2 AND used_at IS NOT NULL",
+                params![sha256_hex(token), client.client_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+        })?;
+        let Some((subject, used_at)) = used else {
+            return Ok(false);
+        };
+        let used_secs_ago = now() - used_at;
+        if used_secs_ago >= REFRESH_GRACE_SECS {
             tracing::warn!(
                 client_id = ?client.client_id,
                 subject = %subject,
-                revoked,
-                "used refresh token presented again; revoked every token of this client"
+                used_secs_ago,
+                "used refresh token presented again; rejected without revoking"
             );
-            Ok(true)
-        })?;
-        Ok(revoked)
+        }
+        Ok(true)
     }
 
     /// 古い refresh に使用済みの印を付けて新しい組を入れるまでを 1 つのトランザクションで行う。
