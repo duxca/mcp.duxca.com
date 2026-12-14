@@ -774,13 +774,12 @@ async fn token(
             ));
         };
         let Some(current) = oauth.load_refresh_token(&client, refresh)? else {
-            if oauth.revoke_on_refresh_reuse(&client, refresh)? {
-                return Ok(token_error(
-                    "invalid_grant",
-                    "refresh token was already used; every token of this client has been revoked",
-                ));
-            }
-            return Ok(token_error("invalid_grant", "refresh token does not exist"));
+            let description = if oauth.warn_on_refresh_reuse(&client, refresh)? {
+                "refresh token was already used"
+            } else {
+                "refresh token does not exist"
+            };
+            return Ok(token_error("invalid_grant", description));
         };
         if current.expires_at < crate::auth::now() {
             return Ok(token_error("invalid_grant", "refresh token has expired"));
