@@ -2254,10 +2254,12 @@ async fn a_reused_code_revokes_the_tokens_issued_from_it() {
     );
 }
 
-/// 入れ替え済みの refresh が猶予の後にもう一度来ても、断るだけで系列は失効させない
-/// （プラットフォームに残った古い控えが数時間後に再提示してくるため）。
+/// 入れ替え済みの refresh の再提示では系列を失効させない（プラットフォームに残った
+/// 古い控えが再提示してくるため）。猶予のうちの再提示は従来どおり断るが、使用から
+/// 猶予を過ぎた前世代（現行ヘッドを発行したトークン）の再提示は、保持側が新しい組の
+/// 保存に失敗した状態とみて、ヘッドを回して回復させる。2 世代以上前は断る。
 #[tokio::test]
-async fn a_refresh_reused_after_the_grace_is_rejected_without_revoking() {
+async fn a_previous_generation_refresh_recovers_without_revoking() {
     let h = harness();
     let (access, refresh, client_id) = issue_token(&h.app).await;
     let rotated = refresh_with(&h.app, &refresh, &client_id).await;
@@ -2268,6 +2270,7 @@ async fn a_refresh_reused_after_the_grace_is_rejected_without_revoking() {
         .unwrap()
         .to_string();
 
+    // 猶予のうちの再提示は従来どおり断る（行き違いの先行成功が正）
     let early = refresh_with(&h.app, &refresh, &client_id).await;
     assert_eq!(early.json()["error"], "invalid_grant");
     assert_eq!(
@@ -2275,14 +2278,46 @@ async fn a_refresh_reused_after_the_grace_is_rejected_without_revoking() {
         StatusCode::OK
     );
 
-    exec(
-        &h,
-        "UPDATE oauth_tokens SET used_at = ?1 WHERE token_sha256 = ?2",
-        rusqlite::params![
-            crate::auth::now() - REFRESH_GRACE_SECS - 1,
-            sha256_hex(&refresh)
-        ],
-    );
+    // 使用時刻とヘッドの発行時刻をそろえて過去へずらし、猶予を過ぎた再提示にする
+    let age_pair = |used: &str, head: &str| {
+        for (column, token) in [("used_at", used), ("issued_at", head)] {
+            exec(
+                &h,
+                &format!(
+                    "UPDATE oauth_tokens SET {column} = {column} - 400 WHERE token_sha256 = ?1"
+                ),
+                [sha256_hex(token)],
+            );
+        }
+    };
+    age_pair(&refresh, &new_refresh);
+    let recovered = refresh_with(&h.app, &refresh, &client_id).await;
+    assert_eq!(recovered.status, StatusCode::OK, "{}", recovered.body);
+    let recovered_access = recovered.json()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let recovered_refresh = recovered.json()["refresh_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // 回復でヘッドは消費されるが、その access は猶予の間まだ使える
+    for token in [&access, &new_access, &recovered_access] {
+        assert_eq!(mcp(&h.app, Some(token), 2).await.status, StatusCode::OK);
+    }
+
+    // 回復で消費されたヘッドの即時再提示は断るが、猶予を過ぎれば回復が続く
+    let early2 = refresh_with(&h.app, &new_refresh, &client_id).await;
+    assert_eq!(early2.json()["error"], "invalid_grant");
+    age_pair(&new_refresh, &recovered_refresh);
+    let recovered2 = refresh_with(&h.app, &new_refresh, &client_id).await;
+    assert_eq!(recovered2.status, StatusCode::OK, "{}", recovered2.body);
+    let head_refresh = recovered2.json()["refresh_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2 世代以上前のトークンは断る。系列は失効しない
     let reused = refresh_with(&h.app, &refresh, &client_id).await;
     assert_eq!(reused.status, StatusCode::BAD_REQUEST);
     assert_eq!(reused.json()["error"], "invalid_grant");
@@ -2290,11 +2325,9 @@ async fn a_refresh_reused_after_the_grace_is_rejected_without_revoking() {
         .as_str()
         .unwrap()
         .contains("already used"));
-    for token in [&access, &new_access] {
-        assert_eq!(mcp(&h.app, Some(token), 2).await.status, StatusCode::OK);
-    }
 
-    let next = refresh_with(&h.app, &new_refresh, &client_id).await;
+    // 現行ヘッドは通常ローテーションできる（失効していない）
+    let next = refresh_with(&h.app, &head_refresh, &client_id).await;
     assert_eq!(next.status, StatusCode::OK, "{}", next.body);
     let next_access = next.json()["access_token"].as_str().unwrap().to_string();
     assert_eq!(
