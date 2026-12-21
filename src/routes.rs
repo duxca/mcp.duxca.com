@@ -774,6 +774,14 @@ async fn token(
             ));
         };
         let Some(current) = oauth.load_refresh_token(&client, refresh)? else {
+            // 保持側が交換応答の保存に失敗すると、使い終えた前世代を提示し続けて
+            // 二度と回復できない。現行ヘッドを発行したトークンなら回復を試す。
+            if let Some(tokens) = oauth.recover_refresh_token(&client, refresh)? {
+                return Ok(token_response(
+                    StatusCode::OK,
+                    serde_json::to_value(tokens).unwrap_or_default(),
+                ));
+            }
             let description = if oauth.warn_on_refresh_reuse(&client, refresh)? {
                 "refresh token was already used"
             } else {

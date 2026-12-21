@@ -1842,6 +1842,107 @@ impl OAuthServer {
         Ok(true)
     }
 
+    /// 使用済みの refresh が「現行ヘッドを発行したトークン」だった場合に限り、ヘッドを
+    /// 消費して新しい組を発行する回復ローテーション。保持側が交換応答の保存に失敗すると
+    /// 使い終えた前世代を提示し続け、通常の拒否では二度と回復できないため。
+    /// 条件: 同じ系列に未使用で期限内のヘッドがあり、その発行時刻が提示トークンの
+    /// 使用時刻と一致する（発行側の時刻読みが 1 秒ずれる場合に備えて 2 秒まで許す）。
+    /// さらに、使用から `REFRESH_GRACE_SECS` を過ぎた再提示に限る。猶予のうちの
+    /// 再提示は同時に refresh した要求の行き違いで、先に成功した組が正であり、
+    /// 従来どおり断る。猶予を過ぎても前世代を提示し続けるのは、保持側が新しい組の
+    /// 保存に失敗した状態であり、ここでだけ回復させる。
+    /// それ以外の使用済みトークン（2 世代以上前、ヘッド使用済み・期限切れ）は `Ok(None)`。
+    /// 何も削除しない。
+    pub fn recover_refresh_token(
+        &self,
+        client: &ClientRecord,
+        token: &str,
+    ) -> Result<Option<OAuthToken>, DbError> {
+        let now = now();
+        let outcome = self.db.write(|tx| -> rusqlite::Result<_> {
+            let presented = tx
+                .query_row(
+                    "SELECT grant_id, used_at FROM oauth_tokens \
+                     WHERE token_sha256 = ?1 AND kind = 'refresh' AND client_id = ?2 \
+                     AND used_at IS NOT NULL AND used_at <= ?3",
+                    params![
+                        sha256_hex(token),
+                        client.client_id,
+                        now - REFRESH_GRACE_SECS
+                    ],
+                    |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?)),
+                )
+                .optional()?;
+            let Some((grant_id, used_at)) = presented else {
+                return Ok(None);
+            };
+            let Some(grant_id) = grant_id else {
+                return Ok(None);
+            };
+            let head = tx
+                .query_row(
+                    &format!(
+                        "SELECT {TOKEN_COLUMNS}, token_sha256, access_sha256, granted_at \
+                         FROM oauth_tokens \
+                         WHERE grant_id = ?1 AND kind = 'refresh' AND client_id = ?2 \
+                         AND used_at IS NULL AND expires_at >= ?3 \
+                         AND issued_at >= ?4 AND issued_at <= ?4 + 2"
+                    ),
+                    params![grant_id, client.client_id, now, used_at],
+                    |r| {
+                        Ok((
+                            issued_token(r)?,
+                            r.get::<_, String>(5)?,
+                            r.get::<_, Option<String>>(6)?,
+                            r.get::<_, Option<i64>>(7)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((head, head_sha, head_access, head_granted_at)) = head else {
+                return Ok(None);
+            };
+            if head.subject.is_empty() || !self.allows(&head.subject) {
+                return Ok(None);
+            }
+            let consumed = tx.execute(
+                "UPDATE oauth_tokens SET used_at = ?2 \
+                 WHERE token_sha256 = ?1 AND used_at IS NULL",
+                params![head_sha, now],
+            )?;
+            if consumed != 1 {
+                return Ok(None);
+            }
+            if let Some(old_access) = head_access {
+                tx.execute(
+                    "UPDATE oauth_tokens SET expires_at = MIN(expires_at, ?2) \
+                     WHERE token_sha256 = ?1 AND kind = 'access'",
+                    params![old_access, now + REFRESH_GRACE_SECS],
+                )?;
+            }
+            tracing::warn!(
+                client_id = ?client.client_id,
+                subject = %head.subject,
+                used_secs_ago = now - used_at,
+                "previous-generation refresh token accepted; rotated the family head"
+            );
+            let grant = Grant {
+                id: &grant_id,
+                granted_at: head_granted_at.unwrap_or(now),
+            };
+            self.issue(
+                tx,
+                &client.client_id,
+                head.scopes,
+                &head.subject,
+                &head.resource,
+                &grant,
+            )
+            .map(Some)
+        })?;
+        Ok(outcome)
+    }
+
     /// 古い refresh に使用済みの印を付けて新しい組を入れるまでを 1 つのトランザクションで行う。
     /// 対の access は消さず、残りを `REFRESH_GRACE_SECS` までに縮める。系列と絶対期限は引き継ぐ。
     pub fn exchange_refresh_token(
